@@ -18,6 +18,11 @@
  * Power off is iOS's power cycle without the restart: bb_on low.
  * bb_ldo is left alone: iOS's kernel never raises it either (only its
  * userspace does, for the USB side of the modem).
+ *
+ * The modem stays off unless the power_on parameter asks for it: no driver
+ * can use it yet (nothing loads its firmware), and powered but idle it costs
+ * 0.3-0.4 W on the iPhone XR. Its port then trains no link and stays empty,
+ * as a port with nothing plugged in.
  */
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -34,6 +39,10 @@
 #define APPLE_BB_SETTLE_MS		100	/* ADT config[9] */
 #define APPLE_BB_OFF_MS			250	/* ADT config[0] */
 
+static bool power_on;
+module_param(power_on, bool, 0444);
+MODULE_PARM_DESC(power_on, "power the modem on (default: off, nothing can use it yet)");
+
 struct apple_bb_pwrctrl_data {
 	bool has_radio_on;
 	unsigned int reset_timeout_us;
@@ -49,6 +58,7 @@ struct apple_bb_pwrctrl {
 	struct gpio_desc *coredump;	/* optional, output */
 	struct gpio_desc *reset_det;	/* optional, input: asserted = modem in reset */
 	struct gpio_desc *exton;	/* optional, input: BB_HOST_WAKE status */
+	bool powered;
 };
 
 /* An Apple "release" leaves the pin to the modem: input, never driven inactive. */
@@ -69,6 +79,12 @@ static int apple_bb_power_on(struct pci_pwrctrl *pwrctrl)
 	struct device *dev = pwrctrl->dev;
 	int ret, rst;
 
+	if (!power_on) {
+		dev_info(dev, "modem kept off (%s.power_on=1 powers it)\n",
+			 KBUILD_MODNAME);
+		return 0;
+	}
+
 	if (bb->sw_sdn) {
 		ret = gpiod_set_value_cansleep(bb->sw_sdn, 0);
 		if (ret)
@@ -78,6 +94,8 @@ static int apple_bb_power_on(struct pci_pwrctrl *pwrctrl)
 	ret = gpiod_set_value_cansleep(bb->bb_on, 1);
 	if (ret)
 		return ret;
+	/* from here on, a failed power on still needs power off */
+	bb->powered = true;
 	if (bb->coredump)
 		gpiod_set_value_cansleep(bb->coredump, 0);
 
@@ -127,6 +145,9 @@ static int apple_bb_power_off(struct pci_pwrctrl *pwrctrl)
 		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
 	int ret;
 
+	if (!bb->powered)
+		return 0;
+
 	if (bb->sw_sdn) {
 		gpiod_set_value_cansleep(bb->sw_sdn, 1);
 		msleep(500);
@@ -135,6 +156,7 @@ static int apple_bb_power_off(struct pci_pwrctrl *pwrctrl)
 	apple_bb_release(bb->bb_rst);
 	ret = gpiod_set_value_cansleep(bb->bb_on, 0);
 	msleep(APPLE_BB_OFF_MS);
+	bb->powered = false;
 	return ret;
 }
 
@@ -153,7 +175,8 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	/* iOS raises bb_on at driver init and keeps it high */
-	bb->bb_on = devm_gpiod_get(dev, "bb-on", GPIOD_OUT_HIGH);
+	bb->bb_on = devm_gpiod_get(dev, "bb-on",
+				   power_on ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
 	if (IS_ERR(bb->bb_on))
 		return dev_err_probe(dev, PTR_ERR(bb->bb_on), "bb-on GPIO\n");
 	bb->sw_sdn = devm_gpiod_get_optional(dev, "shutdown", GPIOD_OUT_HIGH);
